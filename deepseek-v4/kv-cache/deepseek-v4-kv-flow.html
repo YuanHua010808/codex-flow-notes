@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepSeek V4 Flash · 七种 KV 缓存的计算与分配</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef2f5;color:#112f41;font:15px/1.5 system-ui,"Microsoft YaHei","PingFang SC",sans-serif}
+nav{background:#102e40;color:white;padding:12px 14px;position:sticky;top:0;z-index:3}nav>div,footer,main{width:min(100%,1320px);margin:auto}
+nav>div,footer{display:flex;gap:10px;align-items:center;flex-wrap:wrap}nav strong{font-size:14px;letter-spacing:.06em;margin-right:auto}
+nav a,button,input{color:inherit;font:inherit;background:#1c4054;border:1px solid #496373;border-radius:7px;padding:6px 12px;text-decoration:none}
+button,a{cursor:pointer}button:hover,nav a:hover,button[aria-pressed=true]{background:#d4f8ee;color:#074937}input{background:white;color:#102e40;width:92px;font-variant-numeric:tabular-nums}
+main{padding:0 12px}section{background:white;margin:20px auto;scroll-margin-top:84px;overflow:auto;box-shadow:0 3px 20px #1a36450b;border-radius:12px}
+svg{display:block;width:100%;min-width:940px;font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+svg text{user-select:text}svg .jump{cursor:pointer}.jump:hover .node,.jump:focus-visible .node{stroke-width:4;stroke:#17364b}
+footer{padding:0 15px 32px;font-size:13px;color:#455f6f}footer a{color:#155c78}
+#zoomed section svg{width:1500px}.mobile{display:none}
+@media(max-width:850px){nav{position:static}nav strong{display:none}nav>div{gap:6px}nav a,button,input{font-size:13px;padding:6px 9px}.mobile{display:block;margin:12px 12px 0;font-size:13px}section{margin:12px auto;scroll-margin-top:8px}svg{min-width:1050px}}
+@page{size: 1440px 1760px;margin:0}
+@media print{nav,footer,.mobile{display:none}body,main,section,#zoomed section svg,svg{width:1440px;max-width:none;min-width:0;margin:0;padding:0;box-shadow:none;border-radius:0;overflow:visible}body{background:white}section{height:1760px;break-after:page}section:last-child{break-after:auto}svg{height:1760px}}
+</style></head>
+<body>
+<nav><div><strong>DEEPSEEK V4 FLASH</strong><a href="#data">01　计算过程</a><a href="#blocks">02　块分配</a><label>首次输入 <input type="number" id="length" min="1" max="4096" value="4096" step="1" aria-label="请求第一次调度的 token 数"></label><button id="reset">恢复 4096</button><button id="zoom" aria-pressed="false">放大</button><button onclick="print()">打印 / PDF</button></div></nav>
+<p class="mobile">横向滑动查看完整分支，点击缓存编号可在两张图之间跳转。</p>
+<main><section id="data" aria-label="七种缓存的计算过程"></section><section id="blocks" aria-label="六组块 ID 的分配过程"></section></main>
+<footer>点击带编号的缓存框，可在两张图之间定位。源码依据
+<a href="https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/config.json">模型配置</a>
+<a href="https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/model.py#L278">官方模型实现</a>
+<a href="https://github.com/vllm-project/vllm-ascend/blob/v0.25.1rc1/vllm_ascend/models/deepseek_v4.py#L646">State 形状</a>
+<a href="https://github.com/vllm-project/vllm-ascend/blob/v0.25.1rc1/vllm_ascend/models/layer/attention/layer.py#L32">页容量</a>
+<a href="https://github.com/vllm-project/vllm-ascend/blob/v0.25.1rc1/vllm_ascend/patch/platform/patch_kv_cache_utils.py#L59">分组</a>
+<a href="https://github.com/vllm-project/vllm/blob/v0.25.1/vllm/v1/core/kv_cache_manager.py#L398">申请顺序</a></footer>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const navy='#112f41',grey='#466173',faint='#d6e1e6',paper='#f3f7f9',white='#ffffff';
+const ink=['#007566','#305bac','#7444ad','#a04d12'],pale=['#e5f6f0','#ebf2ff','#f3edff','#fff1e1'],border=['#84c9b4','#9db9eb','#bfa4e5','#e6b786'];
+const names=['','SWA 原始 KV','C4 压缩 KV','C4 Indexer K','C128 压缩 KV','C4 Compressor State','C4 Indexer State','C128 Compressor State'];
+const lane=[0,0,1,2,3,1,2,3],mid='middle',end='end';let s='',page=1;
+const fmt=n=>n.toLocaleString('en-US'),ceil=Math.ceil,fl=Math.floor;
+function box(x,y,w,h,fill=white,stroke='none',r=16,cl=''){s+='<rect class="'+cl+'" x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="'+r+'" fill="'+fill+'" stroke="'+stroke+'" stroke-width="1.6"/>'}
+function txt(x,y,t,size=22,color=navy,bold=400,anchor='start'){s+='<text x="'+x+'" y="'+y+'" font-size="'+size+'" font-weight="'+bold+'" text-anchor="'+anchor+'" fill="'+color+'">'+String(t).replaceAll('&','&amp;').replaceAll('<','&lt;')+'</text>'}
+function line(d,color='#8095a3',arrow=true,w=2.5){s+='<path d="'+d+'" fill="none" stroke="'+color+'" stroke-linecap="round" stroke-linejoin="round" stroke-width="'+w+'" '+(arrow?'marker-end="url(#arr'+page+')"':'')+'/>'}
+function down(x,y,y2){line('M'+x+' '+y+'V'+(y2-3))}
+function badge(x,y,n){const c=ink[lane[n]];box(x,y,40,34,c,'none',9);txt(x+20,y+24,'0'+n,19,white,700,mid)}
+function begin(p,title,sub){
+ page=p;s='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1760" role="group" aria-label="'+title+'"><defs><marker id="arr'+p+'" viewBox="0 0 10 10" markerWidth="5" markerHeight="5" refX="9" refY="5" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#8095a3"/></marker></defs>';
+ box(0,0,1440,1760,white,'none',0);box(48,40,34,7,ink[0],'none',3);
+ txt(94,51,'DEEPSEEK V4 FLASH     /     ASCEND A3',19,ink[0],700);txt(1392,51,'0'+p+'   /   02',20,grey,600,end);
+ txt(48,112,title,44,navy,700);txt(48,155,sub,23,grey);
+}
+function finish(id){line('M48 1687H1392',faint,false,1.5);txt(48,1728,'vLLM v0.25.1    /    vLLM-Ascend v0.25.1rc1    ·    A3    ·    block_size = 32',18,grey);txt(1392,1728,'单请求首次预填充  ·  无前缀命中、MTP、CP、PP',18,grey,400,end);$(id).innerHTML=s+'</svg>'}
+function jump(n,y){s+='<g class="jump" id="g'+page+'-'+n+'" data-n="'+n+'" data-p="'+page+'" role="link" tabindex="0" aria-label="'+names[n]+'，跳到'+(page===1?'块分配':'计算过程')+'">'}
+function node(x,y,w,h,n,rows){
+ const a=lane[n];jump(n,y);box(x,y,w,h,pale[a],border[a],15,'node');badge(x+15,y+15,n);txt(x+66,y+40,names[n],n===7?20:21,ink[a],700);
+ rows.forEach((r,i)=>txt(x+17,y+84+34*i,r,20,navy,i===0?600:400));s+='</g>';
+}
+function step(x,y,w,label,title,detail){
+ box(x,y,w,128,paper,faint);txt(x+20,y+33,label,18,ink[0],700);txt(x+20,y+71,title,25,navy,700);txt(x+20,y+105,detail,19,grey);
+}
+function draw(n){
+ const a=fl(n/4),b=fl(n/128),l=Math.min(n,128),k=Math.min(512,a),u=ceil(n/32),v=ceil(a/32),w=ceil(b/32),p=ceil(n/2),q=ceil(n/8),total=u*2+v+w+p+q;
+ const N=fmt(n),A=fmt(a),B=fmt(b),T=fmt(total),P=fmt(p),Q=fmt(q);
+ begin(1,'从输入 token 到七种缓存','按单层展开数据流。43 个主干层依次执行，包含 2 个纯滑窗层、21 个 C4 层和 20 个 C128 层。');
+ step(48,192,382,'01   请求','输入 '+N+' 个 token','调度器确定本次需要的槽位数 N');
+ line('M430 256H472');step(476,192,440,'02   调度器先分配','从块池取出 '+T+' 个块 ID','生成各组块表，具体算法见第 2 页');
+ line('M916 256H958');step(962,192,430,'03   NPU 后执行','按块表计算并写入缓存','块池在启动时已预分配 HBM');
+ down(1177,320,354);box(48,354,1344,129,navy);
+ txt(72,396,'Embedding   →   4 路超连接   →   各层 HC Pre 合并与 RMSNorm   →   X  ['+N+' × 4096]',26,white,700);
+ txt(72,437,'查询支路     X → 低秩投影与归一化 → qᵣ [N × 1024] → 64 个查询头，每头 512 维 → 归一化、旋转末 64 维',21,'#d8ebf1');
+ txt(72,466,'下方各路分别投影同一层的 X。C4 层走前三列，C128 层走第一、四列，纯滑窗层只走第一列。',19,'#bcd4df');
+ const xs=[48,388,728,1068],centers=xs.map(x=>x+162);
+ line('M720 483V514M210 514H1230','#8095a3',false);centers.forEach(c=>down(c,514,546));
+ const titles=['原始 KV 路径','C4 主压缩器','C4 索引压缩器','C128 主压缩器'];
+ const row1=['X × Wkv → 512 维','候选 V 与门控分数 G','独立投影出 V 与 G','候选 V 与门控分数 G'];
+ const row2=['RMSNorm → 部分 RoPE','各有 A、B 两份 512 维','各有 A、B 两份 128 维','各一份 512 维，无重叠'];
+ xs.forEach((x,i)=>{box(x,546,324,125,white,faint);txt(x+17,582,titles[i],24,ink[i],700);txt(x+17,619,row1[i],21);txt(x+17,649,row2[i],20,grey);down(x+162,671,703)});
+ node(48,703,324,186,1,['['+N+' × 512]  ·  BF16','每个位置一条原始 KV','每条 1,024 B']);
+ node(388,703,324,186,5,['['+N+' × 2048]  ·  FP32','V、G 各 2 × 512 个数','每个 token 占 8,192 B']);
+ node(728,703,324,186,6,['['+N+' × 512]  ·  FP32','V、G 各 2 × 128 个数','每个 token 占 2,048 B']);
+ node(1068,703,324,186,7,['['+N+' × 1024]  ·  FP32','V、G 各 512 个数','每个 token 占 4,096 B']);
+ down(210,889,921);box(48,921,324,383,'#f3faf7',border[0]);
+ txt(67,965,'滑动窗口如何读？',23,ink[0],700);
+ ['每个查询最多可见 128 条，','包含自己和之前 127 条。','最后一个查询读取','T'+fmt(n-l+1)+' 至 T'+N+'。','本批有 '+N+' 个查询，','各窗口合起来覆盖整批，','所以本轮要给全部 '+N,'个位置安排写入槽。'].forEach((r,i)=>txt(67,1010+36*i,r,20,i===3?ink[0]:navy,i===3?700:400));
+ down(550,889,921);down(890,889,921);down(1230,889,921);
+ box(388,921,664,171,paper,faint);txt(408,959,'C4 每 4 个位置产出一条，两路各自计算',23,navy,700);
+ txt(408,1000,'上一组 4 个 A ＋ 当前组 4 个 B，首组只用 B。',21);
+ txt(408,1036,'例如第 2 条使用 T1–4 的 A 与 T5–8 的 B。',21);
+ txt(408,1071,'按维加权 → RMSNorm → RoPE，索引路再做 Hadamard 变换',20,grey);
+ box(1068,921,324,171,paper,faint);txt(1085,959,'C128 每 128 个一组',22,navy,700);
+ ['使用本组全部 V、G','按维加权汇总','RMSNorm → RoPE'].forEach((r,i)=>txt(1085,1000+35*i,r,20,i===2?grey:navy));
+ centers.slice(1).forEach(c=>down(c,1092,1124));
+ node(388,1124,324,180,2,['['+A+' × 512]  ·  BF16','⌊N / 4⌋ = '+A+' 条','每条 1,024 B']);
+ node(728,1124,324,180,3,['['+A+' × 128]  ·  INT8','量化后每条另存 FP16 缩放值','128 + 2 = 130 B / 条']);
+ node(1068,1124,324,180,4,['['+B+' × 512]  ·  BF16','⌊N / 128⌋ = '+B+' 条','每条 1,024 B']);
+ box(48,1330,1344,110,paper);
+ txt(70,1371,'压缩器内部',23,navy,700);txt(232,1371,'V = X × Wkv',21);txt(395,1371,'G = X × Wgate',21);txt(600,1371,'权重 = softmax(G + 位置偏置)',21);txt(982,1371,'汇总 = Σ (权重 × V)',21);
+ txt(70,1410,'各压缩器独立投影，沿组内位置逐维算权重。05、06、07 存中间量，02、03、04 只在分组完整后生成。',21,grey);
+ box(48,1465,1344,193,'#e9f0f4');txt(70,1506,'最后一个查询怎样使用这些缓存？',25,navy,700);
+ txt(70,1549,'C4',22,ink[1],700);txt(183,1549,'索引查询由 qᵣ 投影，与 03 打分，选出最多 512 个位置。按编号读取 02，再与 01 一起做注意力。',21);
+ txt(183,1585,'本次读取 '+l+' 条原始 KV ＋ '+k+' 条压缩 KV，共 '+(l+k)+' 条。索引分数只负责筛选，主查询重新计算注意力权重。',20,grey);
+ txt(70,1627,'C128',22,ink[3],700);txt(183,1627,'直接读取 01 和全部可见的 04，共 '+l+' + '+b+' = '+(l+b)+' 条。两种层都在合并后的集合上做一次注意力归一化。',21);
+ finish('data');
+ begin(2,'七种缓存怎样分成六组块 ID','首次调度 N = '+N+' 个 token。先算每类条目数，再按组向上取整。每组内部共用编号，各层数据写到不同的存储区域。');
+ box(48,187,1344,115,navy);txt(72,232,'申请 '+T+' 个块 ID',32,white,700);
+ txt(72,275,'其中 State 共 '+fmt(p+q)+' 个，占 '+((p+q)*100/total).toFixed(1)+'%。',22,'#cce6ed');
+ txt(620,231,'SWA  × 2',20,'#a0e6d7',700);txt(867,231,'压缩结果',20,'#c5d8ff',700);txt(1127,231,'State',20,'#ffd8aa',700);
+ txt(620,275,u+' + '+u,28,white,700);txt(867,275,v+' + '+w,28,white,700);txt(1127,275,P+' + '+Q,28,white,700);
+ txt(48,356,'缓存与条目数',24,navy,700);txt(547,356,'分组规则',24,navy,700);txt(976,356,'块表长度',24,navy,700);txt(1392,356,'申请数',22,grey,600,end);
+ function item(num,y,detail){
+  const c=lane[num];jump(num,y);box(48,y,411,92,pale[c],border[c],13,'node');badge(63,y+13,num);txt(115,y+39,names[num],22,ink[c],700);txt(64,y+73,detail,19,navy);s+='</g>';
+ }
+ function group(y,h,title,l1,l2){box(547,y,342,h,paper,faint,13);const cy=y+h/2;txt(718,cy-27,title,23,navy,700,mid);txt(718,cy+9,l1,20,navy,400,mid);txt(718,cy+41,l2,19,grey,400,mid)}
+ function result(y,name,expression,num,c){box(976,y,416,92,white,border[c],13);txt(993,y+36,name,21,ink[c],700);txt(993,y+72,expression,20,grey);txt(1373,y+59,fmt(num),32,ink[c],700,end)}
+ function right(x,y,r){line('M'+x+' '+y+'H'+(r-4))}
+ function merge(y1,y2){const ym=(y1+y2)/2;line('M459 '+y1+'H502V'+y2+'H459','#8095a3',false);right(502,ym,547)}
+ item(1,432,N+' 条原始 KV  ·  窗口 128');right(459,478,547);
+ group(398,160,'SWA 拆成两组','43 层按 22 层与 21 层分组','同一批 token 各记一次');
+ line('M889 478H931V424H972');line('M931 478V532H972');
+ result(378,'SWA 组 A','⌈'+N+' / 32⌉',u,0);result(486,'SWA 组 B','⌈'+N+' / 32⌉',u,0);
+ item(2,606,A+' 条  ·  512 维 BF16');item(3,711,A+' 条  ·  128 维 INT8 ＋ 缩放值');
+ merge(652,757);group(624,161,'共用一组 C4 结果 ID','每个 ID 对应 32 条压缩结果','每 4 个 token 生成一条');
+ right(889,704,976);result(658,'C4 压缩 KV ＋ 索引键','⌈'+A+' / 32⌉',v,1);
+ item(4,849,B+' 条  ·  512 维 BF16');right(459,895,547);
+ group(833,124,'C128 结果单独一组','每块存 32 条压缩结果','每 128 个 token 生成一条');right(889,895,976);
+ result(849,'C128 压缩 KV','⌈'+B+' / 32⌉',w,3);
+ item(5,987,N+' 条  ·  每条 8,192 B');item(6,1092,N+' 条  ·  每条 2,048 B');
+ merge(1033,1138);group(1005,161,'共用一组 C4 State ID','每个 ID 对应 2 个原始位置','两路 State 不重复计数');
+ right(889,1085,976);result(1039,'C4 两路 State','⌈'+N+' / 2⌉',p,1);
+ item(7,1231,N+' 条  ·  每条 4,096 B');right(459,1277,547);
+ group(1215,124,'C128 State 单独一组','每块存 8 个原始位置','32,768 B ÷ 4,096 B = 8');
+ right(889,1277,976);result(1231,'C128 State','⌈'+N+' / 8⌉',q,3);
+ box(48,1364,1344,159,'#edf3fa');txt(70,1404,'为什么全局块大小为 32，C4 State 每块却只存 2 个位置？',24,navy,700);
+ txt(70,1444,'主 KV 页为 32 × 512 × 2 = 32,768 B，索引键页为 32 × (128 + 2) = 4,160 B。两路 State 分别对齐这两种页。',21);
+ txt(70,1478,'主 State 页可放 4 条，索引 State 页最多放 2 条。源码将两者统一设为 2，主 State 页用掉 16,384 B，余下为填充。',20);
+ txt(70,1507,'上述字节数按单层计算。块 ID 由整组使用，汇总申请量时无需再乘层数。',19,grey);
+ box(48,1544,1344,119,'#fff4e6');txt(70,1582,'INT8 量化与异步调度',23,ink[3],700);
+ txt(70,1617,'假设 W8A8、模型运行类型 BF16、KV 类型 auto。权重量化影响池容量，三路 State 仍用 FP32，申请块数不变。',20);
+ txt(70,1647,'调度时先回收已完成且滑出窗口的旧块。在途 token 仍受保护。后续申请按各组累计所需块数减去已有块表长度。',19,grey);
+ finish('blocks');
+}
+const input=$('length');
+function update(){if(input.validity.valid&&Number.isInteger(input.valueAsNumber))draw(input.valueAsNumber)}
+input.addEventListener('input',update);input.addEventListener('change',()=>{if(!input.value||!input.validity.valid){input.value=Math.min(4096,Math.max(1,Math.floor(Number(input.value)||1)));update()}});
+$('reset').onclick=()=>{input.value=4096;update()};$('zoom').onclick=()=>{const on=document.body.id!=='zoomed';document.body.id=on?'zoomed':'';$('zoom').setAttribute('aria-pressed',on);$('zoom').textContent=on?'适应宽度':'放大'};
+function locate(e){const node=e.target.closest('.jump');if(!node)return;const dest=$('g'+(3-Number(node.dataset.p))+'-'+node.dataset.n);dest.scrollIntoView({block:'center',inline:'center'});dest.focus({preventScroll:true});dest.querySelector('.node').animate([{stroke:navy,strokeWidth:6},{strokeWidth:1.6}],{duration:1250})}
+document.addEventListener('click',locate);document.addEventListener('keydown',e=>{if(e.target.closest('.jump')&&['Enter',' '].includes(e.key)){e.preventDefault();locate(e)}});
+draw(4096);
+</script></body></html>
